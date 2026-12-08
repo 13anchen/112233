@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: hydrolab-deepseek
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LLM_SESSION_SECRET
+        generateValue: true
+      - key: DEEPSEEK_MODEL
+        value: deepseek-flash
