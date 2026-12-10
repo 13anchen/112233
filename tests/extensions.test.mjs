@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import {zipSync,strToU8} from 'fflate';
+import {MODELS,defaults,simulateDepth,simulate} from '../src/engine/models.js';
+import {triangularWeights} from '../src/engine/conceptual.js';
+import {parseNpy,readNpz} from '../src/engine/npz.js';
+import {spatialNpz,recognizeAttributes,validateBasin} from '../src/engine/basin.js';
+import {dataQuality,applyDataEdits} from '../src/engine/quality.js';
+import {demoData} from '../src/engine/data.js';
+import {buildEvidence,reportMarkdown,reportHtml} from '../src/engine/report.js';
+import {evaluate} from '../src/engine/metrics.js';
+import {calibrate} from '../src/engine/optimizer.js';
+const conceptualFixtures=JSON.parse(await fs.readFile(new URL('./conceptual-fixtures.json',import.meta.url),'utf8'));
+for(const fixture of conceptualFixtures.fixtures)test(fixture.model+' matches independent upstream production/source reference with hourly routing',()=>{const q=simulateDepth(fixture.model,conceptualFixtures.rows,fixture.parameters);assert.ok(Math.max(...q.map((v,i)=>Math.abs(v-fixture.depth[i])))<1e-9);});
+function npy(descr,shape,values,fortran=false){const header=`{'descr': '${descr}', 'fortran_order': ${fortran?'True':'False'}, 'shape': (${shape.join(',')}${shape.length===1?',':''}), }\n`,bytes=strToU8(header),size=Number(descr.match(/\d+/)?.[0]||8),out=new Uint8Array(10+bytes.length+values.length*size),view=new DataView(out.buffer);out.set([147,78,85,77,80,89,1,0]);view.setUint16(8,bytes.length,true);out.set(bytes,10);values.forEach((x,i)=>view.setFloat64(10+bytes.length+i*8,x,descr[0]!=='>'));return out;}
+test('NPZ decodes endian and Fortran arrays without evaluating Python headers',()=>{const c=parseNpy(npy('>f8',[2,2],[1,3,2,4],true));assert.deepEqual(c.values,[1,2,3,4]);const zip=zipSync({'p.npy':npy('<f8',[2],[2,3])});assert.deepEqual(readNpz(zip).p.values,[2,3]);assert.throws(()=>parseNpy(new Uint8Array(10)),/NPY/);});
+test('spatial mapping area uses original pixels, not rectangular raster extent',()=>{const a=(shape,values)=>({shape,values,size:values.length,dtype:'<f8'}),metadata={source_cell_area_m2:20,source_crs:'EPSG:32649',static_channels:['dem'],static_normalization:{dem_min:100,dem_max:500},subbasin_values:[1,2]};const b=spatialNpz({weights:a([2,1,2],[1,0,0,1]),static:a([1,1,2],[.25,.75]),basin_pixels:a([2],[100,300]),metadata:a([], [JSON.stringify(metadata)])},'test.npz');assert.equal(b.records[0].values.area,.008);assert.ok(Math.abs(b.records[0].values.elevation-350)<1e-10);assert.equal(b.records.length,3);assert.equal(b.records[0].values.slope,undefined);});
+test('attribute area units are converted only when explicit',()=>{assert.equal(recognizeAttributes({area_m2:2000000}).values.area,2);assert.equal(recognizeAttributes({AREA:2000000}).values.area,undefined);assert.ok(validateBasin({values:{area:-1}}).length);});
+test('data edits stay staged and audit actual changes',()=>{const d=demoData(1),before=d.rows[0].p,e=applyDataEdits(d,{0:{p:'-2'}});assert.equal(d.rows[0].p,before);assert.equal(e.rows[0].p,-2);assert.ok(dataQuality(e.rows,1).errors);assert.equal(e.edits[0].before,before);const blank=applyDataEdits(d,{0:{q:''}});assert.equal(blank.rows[0].q,null);assert.ok(dataQuality(blank.rows,1).warnings);});
+for(const id of ['xaj','hbv','hymod']){
+ test(id+' hourly model is finite and respects zero-input storage balance',()=>{const p=defaults(id),rows=Array.from({length:200},()=>({p:0,e:0})),q=simulateDepth(id,rows,p,{production:0,routing:0});assert.ok(q.every(x=>Number.isFinite(x)&&Math.abs(x)<1e-12));const wet=rows.map((r,i)=>({...r,p:i<5?20:0})),flow=simulateDepth(id,wet,p,{production:0,routing:0});const input=100*(id==='hbv'?p[9]:1);assert.ok(flow.every(x=>Number.isFinite(x)&&x>=0));assert.ok(flow.reduce((s,v)=>s+v,0)<=input+1e-6);assert.equal(MODELS[id].stepHours,1);});
+ test(id+' can be optimized through the shared calibration worker API',async()=>{const d=demoData(1),rows=d.rows.slice(0,160),p=defaults(id);const truth=p.map((x,i)=>i===0?x*1.1:x),obs=simulate(id,rows,truth,120);const series=rows.map((r,i)=>({...r,q:obs[i]}));const result=await calibrate({model:id,rows:series,params:p,bounds:MODELS[id].parameters.map(p=>[p.min,p.max]),area:120,warmup:40,split:120,generations:2,seed:42});assert.ok(result.metrics.calibration.NSE>=result.history[0].score-1e-12);assert.equal(result.params.length,p.length);});
+}
+test('HBV triangular routing conserves unit runoff across fractional widths',()=>{for(const width of [1,1.7,12,25.5])assert.ok(Math.abs(triangularWeights(width).reduce((a,b)=>a+b,0)-1)<1e-12);});
+test('report snapshot labels uncalibrated and synthetic evidence, with escaped HTML',()=>{const d=demoData(1),config={model:'gr4h',area:120,warmup:240,split:1080},p=defaults('gr4h'),q=simulate('gr4h',d.rows,p,120),e=buildEvidence({dataset:d,config,params:p,bounds:MODELS.gr4h.parameters.map(x=>[x.min,x.max]),metrics:evaluate(d.rows,q,config),basin:{values:{name:'<script>alert(1)</script>',area:120},provenance:{}},result:null,dataId:'fixture'});assert.equal(e.dataset.synthetic,true);assert.equal(e.calibration.evaluations,0);const md=reportMarkdown(e,null);assert.match(md,/尚未生成大模型分析/);assert.ok(!reportHtml(md).includes('<script>alert(1)</script>'));});

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.local
+.sites-runtime/
+.local/
+*.tar.gz
+*.log
+scripts/pnpm.cmd
+
+__pycache__/
+*.pyc

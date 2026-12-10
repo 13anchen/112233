@@ -1,0 +1,18 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import {simulateDepth,simulate,defaults,defaultBounds,depthToFlow} from '../src/engine/models.js';
+import {metrics} from '../src/engine/metrics.js';
+import {demoData,inspectData,mapRows,aggregateDaily} from '../src/engine/data.js';
+import {calibrate} from '../src/engine/optimizer.js';
+const fixture=JSON.parse(await fs.readFile(new URL('./reference-fixtures.json',import.meta.url),'utf8'));
+for(const f of fixture.fixtures)test(f.model+' matches independent batch/convolution reference',()=>{const q=simulateDepth(f.model,fixture.rows,f.parameters);assert.equal(q.length,f.depth.length);assert.ok(Math.max(...q.map((v,i)=>Math.abs(v-f.depth[i])))<1e-10);});
+test('zero rain, zero initial storage and zero exchange produce zero runoff',()=>{for(const id of ['gr4j','gr4h','gr5j']){const p=defaults(id);p[1]=0;const q=simulateDepth(id,Array.from({length:100},()=>({p:0,e:4})),p,{production:0,routing:0});assert.ok(q.every(x=>x===0));}});
+test('zero-exchange model cannot release more than rain with empty initial stores',()=>{for(const id of ['gr4j','gr4h','gr5j']){const p=defaults(id);p[1]=0;const rows=Array.from({length:500},(_,i)=>({p:i<20?15:0,e:0}));const q=simulateDepth(id,rows,p,{production:0,routing:0});assert.ok(q.every(v=>Number.isFinite(v)&&v>=0));assert.ok(q.reduce((s,v)=>s+v,0)<=300+1e-9);}});
+test('flow conversion honours actual simulation duration',()=>{assert.equal(depthToFlow(3.6,1,1),1);assert.equal(depthToFlow(86.4,1,24),1);});
+test('perfect fit metrics, missing observations and bias convention',()=>{const m=metrics([1,2,null,4],[1,2,100,4]);assert.equal(m.n,3);assert.equal(m.NSE,1);assert.equal(m.KGE,1);assert.equal(m.RMSE,0);assert.equal(m.PBIAS,0);assert.equal(metrics([1,2,3],[2,4,6]).PBIAS,100);assert.equal(metrics([1,1,1],[1,2,3]).NSE,null);});
+test('data checks reject duplicate, missing and unsupported timestamps',()=>{let d=demoData();d.rows[2].date=d.rows[1].date;assert.equal(inspectData(d).ok,false);});
+test('blank observed Q remains missing; invalid meteorology is not filled',()=>{const rows=mapRows([{date:'2020-01-01',P:'2',PET:'1',Q:''}],{date:'date',p:'P',e:'PET',q:'Q'},'m3s',120,24);assert.equal(rows[0].q,null);assert.throws(()=>mapRows([{date:'2020-01-01',P:'',PET:'1'}],{date:'date',p:'P',e:'PET'},'m3s',120,24),/缺失/);});
+test('hourly-to-daily aggregation sums depths and averages flows',()=>{const d=demoData(1),a=aggregateDaily(d);assert.equal(a.stepHours,24);assert.equal(a.rows.length,60);assert.ok(Math.abs(a.rows[0].p-d.rows.slice(0,24).reduce((s,r)=>s+r.p,0))<1e-10);d.rows.shift();assert.throws(()=>aggregateDaily(d),/不足完整24小时/);});
+test('deterministic calibration improves fit and cannot see validation observations',async()=>{const d=demoData(),config={model:'gr4j',rows:d.rows,params:defaults('gr4j'),bounds:defaultBounds('gr4j'),area:120,warmup:365,split:876,generations:20,seed:42};const a=await calibrate(config);const changed=d.rows.map((r,i)=>({...r,q:i>=876?r.q*100+999:r.q}));const b=await calibrate({...config,rows:changed});assert.deepEqual(a.params,b.params);assert.equal(a.metrics.calibration.NSE,b.metrics.calibration.NSE);assert.ok(a.history.at(-1).score>=a.history[0].score);assert.notEqual(a.metrics.validation.NSE,b.metrics.validation.NSE);assert.equal(a.evaluations,32*21);});
+test('invalid parameter ranges fail before optimization',async()=>{const d=demoData(),b=defaultBounds('gr4j');b[0]=[10,5];await assert.rejects(calibrate({model:'gr4j',rows:d.rows,params:defaults('gr4j'),bounds:b,area:120,warmup:365,split:876,generations:10,seed:42}),/下限/);});

@@ -1,0 +1,15 @@
+.git
+.openai
+.local
+.sites-runtime
+node_modules
+dist
+.env
+.env.local
+.env.*.local
+*.log
+*.tar.gz
+scripts/pnpm.cmd
+
+**/__pycache__
+*.pyc
